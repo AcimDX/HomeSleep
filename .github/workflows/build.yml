@@ -1,0 +1,94 @@
+name: Build HomeSleep APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Generate Icon PNG
+        run: |
+          python3 - << 'EOF'
+          import os, struct, zlib
+          os.makedirs("res/mipmap-xxhdpi", exist_ok=True)
+          w = h = 144
+          rows = []
+          for y in range(h):
+              row = bytearray([0])
+              for x in range(w):
+                  dx = x - 72
+                  dy = y - 72
+                  d2 = dx * dx + dy * dy
+                  if d2 <= 64 * 64:
+                      in_ring = (26 * 26 <= d2 <= 34 * 34) and not (y < 72 and abs(dx) < 11)
+                      in_stem = abs(dx) <= 4 and 34 <= y <= 70
+                      if in_ring or in_stem:
+                          row += bytes((255, 255, 255, 255))
+                      else:
+                          row += bytes((30, 30, 30, 255))
+                  else:
+                      row += bytes((0, 0, 0, 0))
+              rows.append(bytes(row))
+          def chunk(t, d):
+              return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+          ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(b"".join(rows))) + chunk(b"IEND", b"")
+          with open("res/mipmap-xxhdpi/ic_launcher.png", "wb") as f:
+              f.write(png)
+          EOF
+
+      - name: Build APK
+        run: |
+          set -e
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BT=$(ls -d "$SDK/build-tools/"* | sort -V | tail -n 1)
+          PLAT=$(ls -d "$SDK/platforms/android-"* | sort -V | tail -n 1)
+
+          mkdir -p build/compiled build/gen build/obj build/dex
+
+          "$BT/aapt2" compile --dir res -o build/compiled/
+          "$BT/aapt2" link -I "$PLAT/android.jar" \
+            --manifest AndroidManifest.xml \
+            --java build/gen \
+            --auto-add-overlay \
+            -o build/unaligned.apk \
+            build/compiled/*.flat
+
+          javac -source 8 -target 8 -Xlint:-options \
+            -cp "$PLAT/android.jar" \
+            -d build/obj \
+            $(find build/gen src -name "*.java")
+
+          "$BT/d8" --lib "$PLAT/android.jar" --min-api 21 \
+            --output build/dex \
+            $(find build/obj -name "*.class")
+
+          (cd build/dex && zip -u ../unaligned.apk classes.dex)
+
+          "$BT/zipalign" -f -p 4 build/unaligned.apk build/aligned.apk
+
+          keytool -genkeypair -v -keystore build/debug.keystore \
+            -storepass android -alias androiddebugkey -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=HomeSleep,O=Local,C=ID"
+
+          "$BT/apksigner" sign \
+            --ks build/debug.keystore \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out HomeSleep.apk \
+            build/aligned.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HomeSleep-APK
+          path: HomeSleep.apk
